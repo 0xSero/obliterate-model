@@ -19,6 +19,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import subprocess
 import sys
@@ -52,6 +53,31 @@ def host_tx_bytes() -> int:
             if ":" in line and not line.strip().startswith(("lo:", "docker", "br-", "veth")):
                 tx += int(line.split(":")[1].split()[8])
     return tx
+
+
+def local_fingerprint(path: Path) -> tuple[int, str, str]:
+    """Stream once: Hub LFS SHA-256 and regular Git blob SHA-1."""
+    size = path.stat().st_size
+    sha256 = hashlib.sha256()
+    blob = hashlib.sha1(f"blob {size}\0".encode())
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+            sha256.update(chunk)
+            blob.update(chunk)
+    return size, sha256.hexdigest(), blob.hexdigest()
+
+
+def remote_matches(remote, fingerprint: tuple[int, str, str]) -> bool:
+    """Missing hash metadata is not evidence that contents match."""
+    if remote is None:
+        return False
+    size, sha256, blob = fingerprint
+    if remote.size != size:
+        return False
+    lfs = getattr(remote, "lfs", None)
+    if lfs is not None:
+        return getattr(lfs, "sha256", None) == sha256
+    return getattr(remote, "blob_id", None) == blob
 
 
 def run_batch(
@@ -134,7 +160,10 @@ def main() -> None:
         else:
             edited_shards.append(s)
 
-    existing = {f.path for f in api.list_repo_tree(args.repo_id, recursive=True) if hasattr(f, "size")}
+    # Cache hashes for this run; the source directory must remain unchanged.
+    print("Hashing local files for content-aware resume and verification...", flush=True)
+    fingerprints = {f: local_fingerprint(model_dir / f) for f in all_local}
+    existing = {f.path: f for f in api.list_repo_tree(args.repo_id, recursive=True) if hasattr(f, "size")}
     print(
         f"Repo {args.repo_id}: {len(existing)} files already live | "
         f"local: {len(non_shards)} support, {len(untouched_shards)} untouched shards, {len(edited_shards)} edited shards",
@@ -142,7 +171,10 @@ def main() -> None:
     )
 
     # 1. Support files + untouched shards first (fast Xet dedup)
-    phase1 = [f for f in non_shards + untouched_shards if f not in existing]
+    phase1 = [
+        f for f in non_shards + untouched_shards
+        if not remote_matches(existing.get(f), fingerprints[f])
+    ]
     if phase1:
         print(f"\n[Phase 1] Uploading {len(phase1)} support files + untouched shards...", flush=True)
         for attempt in range(1, 5):
@@ -157,8 +189,11 @@ def main() -> None:
             sys.exit("Phase 1 failed after 4 attempts")
 
     # 2. Edited shards in isolated small batches
-    existing = {f.path for f in api.list_repo_tree(args.repo_id, recursive=True) if hasattr(f, "size")}
-    todo = [s for s in edited_shards if s not in existing]
+    existing = {f.path: f for f in api.list_repo_tree(args.repo_id, recursive=True) if hasattr(f, "size")}
+    todo = [
+        s for s in edited_shards
+        if not remote_matches(existing.get(s), fingerprints[s])
+    ]
     print(f"\n[Phase 2] Edited shards remaining: {len(todo)}/{len(edited_shards)}", flush=True)
 
     t_all = time.perf_counter()
@@ -188,9 +223,15 @@ def main() -> None:
         print(f"Progress: {done}/{len(todo)} edited shards committed | elapsed={elapsed/60:.1f}m | ETA={eta_m:.1f}m", flush=True)
 
     # 3. Final completeness audit
-    final_files = {f.path for f in api.list_repo_tree(args.repo_id, recursive=True) if hasattr(f, "size")}
+    final_files = {f.path: f for f in api.list_repo_tree(args.repo_id, recursive=True) if hasattr(f, "size")}
     missing_local = [f for f in all_local if f not in final_files]
+    mismatched = [
+        f for f in all_local
+        if f in final_files and not remote_matches(final_files[f], fingerprints[f])
+    ]
     print(f"\nFINAL AUDIT: {len(final_files)} files on HF | missing vs model_dir: {missing_local}", flush=True)
+    print(f"Content mismatches or unavailable hashes: {mismatched}", flush=True)
+    missing_stock = []
     if stock_dir:
         stock_files = [
             str(p.relative_to(stock_dir))
@@ -199,7 +240,7 @@ def main() -> None:
         ]
         missing_stock = [f for f in stock_files if f not in final_files]
         print(f"Missing vs stock_dir: {missing_stock}", flush=True)
-    if missing_local:
+    if missing_local or missing_stock or mismatched:
         sys.exit(1)
     print("UPLOAD COMPLETE AND VERIFIED!", flush=True)
 
