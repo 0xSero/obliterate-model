@@ -36,7 +36,9 @@ Uploading 300–1,500 GB checkpoints with `hf upload-large-folder` or `HF_XET_HI
    - Monitors host outbound TX bytes every 10s; kills & retries any subprocess that stalls `<200 KB` for `>120s`, automatically falling back to plain LFS after 2 Xet stalls.
    - Grid-Aware projection leaves >97% of MXFP4 weights bit-identical, so Xet deduplicates ~75% of every edited shard too.
 3. **Final Completeness Verification (NEVER skip!):**
-   - Diff `api.list_repo_tree(repo_id, recursive=True)` against every file in the stock model directory and assert **zero missing shards AND zero missing tokenizer/config/code files**.
+    - Diff `api.list_repo_tree(repo_id, recursive=True)` against every file in the stock model directory and assert **zero missing shards AND zero missing tokenizer/config/code files**.
+    - The uploader hashes local files once per run (streaming, bounded memory). Existing remote files are skipped only when their size and Hub LFS SHA-256 or regular Git blob SHA-1 match. Keep the local directory unchanged during the upload.
+    - The final audit checks local content hashes against remote metadata and fails on missing local/stock files, content mismatches, or unavailable remote hashes. Stock files are checked for presence, not content equality, since candidate weights intentionally differ.
 
 ---
 
